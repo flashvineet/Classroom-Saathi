@@ -14,7 +14,8 @@ const [lang,setLang]=useState('en-IN'),[request,setRequest]=useState(''),[result
 [status,setStatus]=useState('Ready when you are'),
 [tab,setTab]=useState('notes'),
 [isGenerating,setIsGenerating]=useState(false)
- const supported=typeof window!=='undefined'&&('SpeechRecognition'in window||'webkitSpeechRecognition'in window)
+const recognition = useRef(null);
+const supported=typeof window!=='undefined'&&('SpeechRecognition'in window||'webkitSpeechRecognition'in window)
  useEffect(()=>()=>{recognition.current?.stop();window.speechSynthesis?.cancel()},[])
  function listen(){
   const SR=window.SpeechRecognition||window.webkitSpeechRecognition
@@ -86,18 +87,41 @@ async function generate() {
  function download(){const blob=new Blob([content()],{type:'text/plain;charset=utf-8'}),url=URL.createObjectURL(blob),a=document.createElement('a');a.href=url;a.download='classroom-saathi-resource.txt';a.click();URL.revokeObjectURL(url);setStatus('Resource downloaded.')}
  return <div className="app"><header><div className="brand"><div className="logo"><AudioLines/></div><div><b>Classroom Saathi</b><small>Voice-first teaching assistant</small></div></div><div className="headright"><span className="mode">● AI-powered mode</span><label><Languages size={16}/><select value={lang} onChange={e=>setLang(e.target.value)}><option value="en-IN">English (India)</option><option value="hi-IN">Hindi</option><option value="en-IN">Hinglish (English recognition)</option></select><ChevronDown size={13}/></label></div></header>
  <main><section className="hero"><div><div className="eyebrow"><Sparkles size={14}/> YOUR CLASSROOM, SIMPLIFIED</div><h1>Good teaching starts<br/><em>with a conversation.</em></h1><p>Speak what you want to teach. Turn your instructions into classroom-ready notes, visuals and assessments.</p></div><aside><BookOpen/><div><b>Designed for Indian teachers</b><small>English · Hindi · Hinglish*</small><small className="tiny">*Hinglish recognition depends on browser language support.</small></div></aside></section>
- <section className="columns"><div className="panel"><div className="panelhead"><h2><i>01</i> Tell me what you're teaching</h2><small>VOICE INPUT</small></div><label className="field" htmlFor="request">Your instruction</label><textarea id="request" value={request} onChange={e=>setRequest(e.target.value)} placeholder="For example: Explain refraction to Class 9 students with a simple diagram and prepare five questions…" rows="5"/><div className="microw"><button className={`mic ${listening?'on':''}`} onClick={listen}>{listening?<MicOff/>:<Mic/>}{listening?'Stop listening':'Speak your request'}</button><small>{supported?'Microphone permission required':'Voice unavailable in this browser'}</small></div><div className="status">{status}</div><hr/><div className="suggesthead"><b>Try a sample request</b><small>QUICK START</small></div><div className="samples">{suggestions.map(s=><button key={s} onClick={()=>{setRequest(s);setStatus('Sample loaded. Generate when ready.')}}>{s}<button
+ <section className="columns"><div className="panel"><div className="panelhead"><h2><i>01</i> Tell me what you're teaching</h2><small>VOICE INPUT</small></div><label className="field" htmlFor="request">Your instruction</label><textarea id="request" value={request} onChange={e=>setRequest(e.target.value)} placeholder="For example: Explain refraction to Class 9 students with a simple diagram and prepare five questions…" rows="5"/><div className="microw"><button className={`mic ${listening?'on':''}`} onClick={listen}>{listening?<MicOff/>:<Mic/>}{listening?'Stop listening':'Speak your request'}</button><small>{supported?'Microphone permission required':'Voice unavailable in this browser'}</small></div><div className="status">{status}</div><hr/><div className="suggesthead"><b>Try a sample request</b><small>QUICK START</small></div>
+<div className="samples">
+  {suggestions.map(s => (
+    <button
+      type="button"
+      key={s}
+      onClick={() => {
+        setRequest(s);
+        setStatus('Sample loaded. Generate when ready.');
+      }}
+    >
+      {s}
+    </button>
+  ))}
+</div>
+
+<button
+  type="button"
   className="generate"
   onClick={generate}
   disabled={isGenerating}
 >
-  <WandSparkles size={17}/>
+  <WandSparkles size={17} />
   {isGenerating
     ? 'Generating with Gemini AI...'
     : 'Generate classroom resources'}
-</button><p className="privacy">
-  <CircleHelp size={13}/>
-  Powered by Gemini AI. Review all generated resources before teaching.</p></div>
+</button>
+
+<p className="privacy">
+  <CircleHelp size={13} />
+  Powered by Gemini AI. Review all generated resources before teaching.
+</p>
+</div>
+</div>
+</section>
  <div className="panel output"><div className="panelhead"><h2><i>02</i> Your classroom resources</h2><small>TEACHER REVIEW</small></div>{!result?<div className="empty"><div className="emptyicon"><Mic size={30}/></div><h3>Your resources will appear here</h3><p>Speak or type a request, or choose one of the examples. Review every draft before using it in class.</p></div>:<><div className="resulttitle"><div><small>{result.grade} · {result.subject}</small><h3>{result.title}</h3><span><Check size={13}/>{result.confidence}</span></div><button className="clear" onClick={()=>setResult(null)} aria-label="Clear result"><X/></button></div><nav><button className={tab==='notes'?'active':''} onClick={()=>setTab('notes')}><BookOpen/> Notes</button><button className={tab==='visual'?'active':''} onClick={()=>setTab('visual')}><ImageIcon/> Visual</button><button className={tab==='quiz'?'active':''} onClick={()=>setTab('quiz')}><ClipboardList/> Assessment</button></nav><div className="resultbody">{tab==='notes'&&<><div className="subhead"><b>Key learning points</b><button onClick={()=>speak(result.notes.join('. '))}><Volume2/> Listen</button></div><p className="definition">{result.notes[0]}</p><ul>{result.notes.slice(1).map((n,i)=><li key={i}>{n}</li>)}</ul><div className="example"><b>Classroom example</b><p>{result.example}</p></div></>}{tab==='visual'&&<><div className="subhead"><b>Visual explanation</b><small>ILLUSTRATIVE DIAGRAM</small></div><Diagram type={result.visual}/><p className="caption">Illustrative teaching aid. Verify against your prescribed textbook before presenting.</p></>}{tab==='quiz'&&<><div className="subhead"><b>Knowledge check</b><small>{result.questions.length} QUESTIONS</small></div>{result.questions.map((q,i)=><details className="question" key={i}><summary><b>{String(i+1).padStart(2,'0')}</b>{q.q}</summary><p>{q.a}</p></details>)}</>}</div><div className="actions"><button onClick={copy}><Copy/> Copy</button><button onClick={download}><Download/> Download</button><button className="read" onClick={()=>speak(`Your ${result.title} resources are ready for review.`)}><Volume2/> Read aloud</button></div><p className="warning"><CircleHelp/> Draft content only. Teacher verification is required.</p></>}</div></section>
  <section className="footcards"><article><Mic/><div><b>Speak naturally</b><p>Give instructions as you would to a colleague. Type if voice is unavailable.</p></div></article><article><WandSparkles/><div><b>Review before sharing</b><p>Generated drafts should be checked against trusted learning material.</p></div></article><article><Share2/><div><b>Keep control</b><p>Copy or download resources and decide what is appropriate for students.</p></div></article></section><footer><span>Classroom Saathi · MVP prototype</span><span>Built to support teachers, not replace them.</span></footer></main></div>
 }
