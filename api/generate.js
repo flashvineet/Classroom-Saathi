@@ -1,20 +1,15 @@
 
-const MODEL = "gemini-3.8-flash";
-const MAX_ATTEMPTS = 3;
+const GROQ_MODEL = "openai/gpt-oss-20b";
+const GEMINI_MODEL = process.env.GEMINI_MODEL || "gemini-3.8-flash";
 
-const sleep = (ms) =>
-  new Promise((resolve) => setTimeout(resolve, ms));
-
-function buildPrompt(text) {
-  return `
+const SYSTEM_PROMPT = `
 You are Classroom Saathi, an expert Indian school teaching assistant.
 
-Create accurate, age-appropriate classroom resources.
+Create accurate, age-appropriate educational resources for Indian school students.
 
-TEACHER INSTRUCTION:
-${text}
+Follow the teacher's instructions carefully.
 
-Return ONLY valid JSON using this structure:
+Return ONLY valid JSON in this exact structure:
 
 {
   "title": "Lesson title",
@@ -22,7 +17,7 @@ Return ONLY valid JSON using this structure:
   "subject": "Science / Physics",
   "confidence": "AI-generated draft — teacher review required",
   "notes": [
-    "Clear definition of the topic",
+    "Definition of the topic",
     "Key learning point 1",
     "Key learning point 2",
     "Key learning point 3"
@@ -30,7 +25,7 @@ Return ONLY valid JSON using this structure:
   "example": "A relatable real-life example.",
   "questions": [
     {
-      "q": "Question for students",
+      "q": "Question",
       "a": "Correct answer"
     }
   ],
@@ -38,54 +33,69 @@ Return ONLY valid JSON using this structure:
 }
 
 RULES:
-1. Identify grade, subject and topic.
+
+1. Identify topic, grade and subject.
 2. Use simple, student-friendly language.
-3. Provide structured and accurate notes.
-4. Include relevant real-life examples.
-5. Generate the number of questions requested.
+3. Generate structured and useful notes.
+4. Include three real-life examples in the example field when requested.
+5. Generate the exact number of questions requested.
 6. If no number is specified, generate five questions.
-7. Include correct answers for every question.
+7. Every question must have a correct answer.
 8. Use visual values: refraction, photosynthesis, water, fractions.
 9. Use generic for other topics.
 10. Never invent textbook references.
-11. Return valid JSON only.
+11. Do not claim that generated content is verified.
+12. Ensure valid JSON with all required fields.
 `;
+
+function buildPrompt(text) {
+  return `${SYSTEM_PROMPT}
+
+TEACHER INSTRUCTION:
+${text}`;
 }
 
-function parseResources(text) {
-  let cleaned = text
+function parseResources(raw) {
+  if (!raw || typeof raw !== "string") {
+    throw new Error("Empty AI response.");
+  }
+
+  const cleaned = raw
     .replace(/^```json\s*/i, "")
     .replace(/^```\s*/i, "")
-    .replace(/\s*```$/i, "")
+    .replace(/\s*```$/, "")
     .trim();
 
-  // Recover JSON if the model adds surrounding text.
-  const start = cleaned.indexOf("{");
-  const end = cleaned.lastIndexOf("}");
-
-  if (start === -1 || end === -1 || end < start) {
-    throw new Error("Gemini returned an invalid JSON response.");
-  }
-
-  cleaned = cleaned.slice(start, end + 1);
-
-  const result = JSON.parse(cleaned);
+  const data = JSON.parse(cleaned);
 
   if (
-    !result.title ||
-    !Array.isArray(result.notes) ||
-    !Array.isArray(result.questions) ||
-    !result.questions.every(
-      (q) =>
-        q &&
-        typeof q.q === "string" &&
-        typeof q.a === "string"
-    )
+    !data.title ||
+    !Array.isArray(data.notes) ||
+    !Array.isArray(data.questions)
   ) {
-    throw new Error("Generated classroom resources have an invalid structure.");
+    throw new Error("Invalid classroom resource structure.");
   }
 
-  const validVisuals = [
+  const questions = data.questions.map((q) => {
+    if (Array.isArray(q)) {
+      return { q: String(q[0]), a: String(q[1]) };
+    }
+
+    return {
+      q: String(q.q || ""),
+      a: String(q.a || "")
+    };
+  });
+
+  if (
+    data.notes.length === 0 ||
+    data.notes.some(n => typeof n !== "string") ||
+    questions.some(q => !q.q || !q.a)
+  ) {
+    throw new Error("Incomplete classroom resources.");
+  }
+
+  const allowedVisuals = [
     "refraction",
     "photosynthesis",
     "water",
@@ -93,27 +103,112 @@ function parseResources(text) {
     "generic"
   ];
 
-  if (!validVisuals.includes(result.visual)) {
-    result.visual = "generic";
+  return {
+    title: String(data.title),
+    grade: String(data.grade || "Your class"),
+    subject: String(data.subject || "To be confirmed"),
+    confidence: "AI-generated draft — teacher review required",
+    notes: data.notes,
+    example: String(data.example || "No example provided."),
+    questions,
+    visual: allowedVisuals.includes(data.visual)
+      ? data.visual
+      : "generic"
+  };
+}
+
+async function callGroq(text) {
+  const response = await fetch(
+    "https://api.groq.com/openai/v1/chat/completions",
+    {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${process.env.GROQ_API_KEY}`
+      },
+      body: JSON.stringify({
+        model: GROQ_MODEL,
+        messages: [
+          {
+            role: "user",
+            content: buildPrompt(text)
+          }
+        ],
+        response_format: {
+          type: "json_object"
+        },
+        max_completion_tokens: 3000
+      }),
+      signal: AbortSignal.timeout(40000)
+    }
+  );
+
+  const data = await response.json();
+
+  if (!response.ok) {
+    throw new Error(
+      `Groq HTTP ${response.status}: ${
+        data.error?.message || "Provider unavailable"
+      }`
+    );
   }
 
-  return result;
+  const content = data.choices?.[0]?.message?.content;
+
+  return parseResources(content);
+}
+
+async function callGemini(text) {
+  const response = await fetch(
+    `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent`,
+    {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "x-goog-api-key": process.env.GEMINI_API_KEY
+      },
+      body: JSON.stringify({
+        contents: [
+          {
+            parts: [
+              {
+                text: buildPrompt(text)
+              }
+            ]
+          }
+        ],
+        generationConfig: {
+          responseMimeType: "application/json",
+          temperature: 0.4,
+          maxOutputTokens: 3000
+        }
+      }),
+      signal: AbortSignal.timeout(40000)
+    }
+  );
+
+  const data = await response.json();
+
+  if (!response.ok) {
+    throw new Error(
+      `Gemini HTTP ${response.status}: ${
+        data.error?.message || "Provider unavailable"
+      }`
+    );
+  }
+
+  const content = data.candidates?.[0]?.content?.parts
+    ?.map(part => part.text || "")
+    .join("")
+    .trim();
+
+  return parseResources(content);
 }
 
 export default async function handler(req, res) {
-  res.setHeader("Cache-Control", "no-store");
-
   if (req.method !== "POST") {
     return res.status(405).json({
       error: "Method not allowed."
-    });
-  }
-
-  const apiKey = process.env.GEMINI_API_KEY;
-
-  if (!apiKey) {
-    return res.status(500).json({
-      error: "Gemini API key is not configured in Vercel."
     });
   }
 
@@ -134,119 +229,52 @@ export default async function handler(req, res) {
     });
   }
 
-  const endpoint =
-    `https://generativelanguage.googleapis.com/v1beta/models/${MODEL}:generateContent`;
+  const hasGroq = Boolean(process.env.GROQ_API_KEY);
+  const hasGemini = Boolean(process.env.GEMINI_API_KEY);
 
-  const prompt = buildPrompt(text.trim());
+  if (!hasGroq && !hasGemini) {
+    return res.status(500).json({
+      error: "No AI provider is configured."
+    });
+  }
 
-  let lastError = null;
+  const errors = [];
 
-  for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
+  // PRIMARY PROVIDER: GROQ
+  if (hasGroq) {
     try {
-      const response = await fetch(endpoint, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "x-goog-api-key": apiKey
-        },
-        body: JSON.stringify({
-          contents: [
-            {
-              parts: [{ text: prompt }]
-            }
-          ],
-          generationConfig: {
-            responseMimeType: "application/json",
-            temperature: 0.4,
-            maxOutputTokens: 4000
-          }
-        })
-      });
+      const resources = await callGroq(text.trim());
 
-      const data = await response.json();
-
-      if (!response.ok) {
-        const status = response.status;
-
-        const message =
-          data.error?.message ||
-          "Gemini API request failed.";
-
-        const retryable = [
-          408, 429, 500, 502, 503, 504
-        ].includes(status);
-
-        if (retryable && attempt < MAX_ATTEMPTS) {
-          const retryAfter = Number(
-            response.headers.get("Retry-After")
-          );
-
-          const delay =
-            Number.isFinite(retryAfter) && retryAfter > 0
-              ? Math.min(retryAfter * 1000, 3000)
-              : 800 * Math.pow(2, attempt - 1) +
-                Math.floor(Math.random() * 300);
-
-          console.warn(
-            `Gemini returned ${status}. Retry ${attempt + 1}/${MAX_ATTEMPTS} after ${delay}ms.`
-          );
-
-          await sleep(delay);
-          continue;
-        }
-
-        if (status === 503 || status === 429) {
-          return res.status(status).json({
-            error:
-              "Gemini is temporarily busy. Please wait a little and try again."
-          });
-        }
-
-        console.error("Gemini API error:", {
-          status,
-          message
-        });
-
-        return res.status(status).json({
-          error: message
-        });
-      }
-
-      const generatedText =
-        data.candidates?.[0]?.content?.parts
-          ?.map((part) => part.text || "")
-          .join("")
-          .trim();
-
-      if (!generatedText) {
-        throw new Error(
-          "Gemini returned an empty response."
-        );
-      }
-
-      const resources = parseResources(generatedText);
+      console.log("Classroom Saathi: Groq generation successful.");
 
       return res.status(200).json(resources);
 
     } catch (error) {
-      lastError = error;
-
-      console.error(
-        `Generation attempt ${attempt} failed:`,
-        error.message
-      );
-
-      if (attempt < MAX_ATTEMPTS) {
-        await sleep(800 * Math.pow(2, attempt - 1));
-        continue;
-      }
+      console.error("Groq provider failed:", error.message);
+      errors.push("Groq: " + error.message);
     }
   }
 
-  console.error("All Gemini attempts failed:", lastError);
+  // BACKUP PROVIDER: GEMINI
+  if (hasGemini) {
+    try {
+      const resources = await callGemini(text.trim());
 
-  return res.status(502).json({
+      console.log("Classroom Saathi: Gemini fallback successful.");
+
+      return res.status(200).json(resources);
+
+    } catch (error) {
+      console.error("Gemini fallback failed:", error.message);
+      errors.push("Gemini: " + error.message);
+    }
+  }
+
+  console.error("All AI providers failed:", errors);
+
+  return res.status(503).json({
     error:
-      "Unable to generate classroom resources after multiple attempts. Please try again shortly."
+      "Both AI providers are temporarily unavailable. Please try again shortly.",
+    providers: errors
   });
 }
