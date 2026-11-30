@@ -1,8 +1,8 @@
 
 export default async function handler(req, res) {
-  if (req.method !== "POST") {
+  if (req.method !== 'POST') {
     return res.status(405).json({
-      error: "Method not allowed"
+      error: 'Method not allowed.'
     });
   }
 
@@ -11,34 +11,36 @@ export default async function handler(req, res) {
 
     if (!apiKey) {
       return res.status(500).json({
-        error: "Gemini API key is not configured."
+        error: 'Gemini API key is not configured in Vercel.'
       });
     }
 
     const { text } = req.body || {};
 
-    if (!text || typeof text !== "string" || !text.trim()) {
+    if (
+      typeof text !== 'string' ||
+      !text.trim()
+    ) {
       return res.status(400).json({
-        error: "Please provide a teaching instruction."
+        error: 'Please provide a teaching instruction.'
       });
     }
 
     if (text.length > 4000) {
       return res.status(400).json({
-        error: "Instruction is too long. Maximum 4000 characters."
+        error: 'Maximum instruction length is 4000 characters.'
       });
     }
 
     const prompt = `
 You are Classroom Saathi, an expert Indian school teaching assistant.
 
-Create useful, accurate, age-appropriate classroom resources
-based on the teacher's instruction.
+Create accurate, structured, age-appropriate classroom resources.
 
 TEACHER INSTRUCTION:
-${text}
+${text.trim()}
 
-Return ONLY valid JSON with this exact structure:
+Return ONLY valid JSON in this structure:
 
 {
   "title": "Lesson title",
@@ -61,38 +63,44 @@ Return ONLY valid JSON with this exact structure:
   "visual": "refraction"
 }
 
-INSTRUCTIONS:
-1. Identify the grade, subject and topic.
-2. Explain concepts in simple student-friendly language.
-3. Provide structured notes with important learning points.
-4. Include a relatable real-life example.
-5. Generate the number of questions requested by the teacher.
-   If no number is specified, generate five questions.
-6. Include correct answers for every question.
-7. Use these visual values when appropriate:
+RULES:
+
+1. Identify the topic, grade and subject from the instruction.
+2. Use simple, student-friendly language.
+3. Provide one clear definition followed by structured learning points.
+4. Include at least four useful learning points.
+5. Include a relatable real-life example.
+6. Generate the number of questions requested by the teacher.
+7. If no number is specified, generate five questions.
+8. Every question must have a correct answer.
+9. Use visual values:
    refraction, photosynthesis, water, fractions.
-   Otherwise use generic.
-8. Never invent textbook references or claim verification.
-9. Ensure the output follows the JSON structure exactly.
-10. Do not include Markdown or commentary outside the JSON.
+10. For other topics, use generic.
+11. Never invent textbook references or claim textbook verification.
+12. If the grade is not specified, use "Your class".
+13. Return all fields in the requested JSON structure.
+14. Do not include Markdown or explanations outside JSON.
 `;
 
     const response = await fetch(
-      "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash:generateContent",
+      'https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash:generateContent',
       {
-        method: "POST",
+        method: 'POST',
         headers: {
-          "Content-Type": "application/json",
-          "x-goog-api-key": apiKey
+          'Content-Type': 'application/json',
+          'x-goog-api-key': apiKey
         },
         body: JSON.stringify({
           contents: [
             {
-              parts: [{ text: prompt }]
+              role: 'user',
+              parts: [
+                { text: prompt }
+              ]
             }
           ],
           generationConfig: {
-            responseMimeType: "application/json",
+            responseMimeType: 'application/json',
             temperature: 0.4,
             maxOutputTokens: 4000
           }
@@ -103,47 +111,79 @@ INSTRUCTIONS:
     const data = await response.json();
 
     if (!response.ok) {
-      console.error("Gemini API error:", data);
-      return res.status(response.status).json({
-        error: data.error?.message || "Gemini generation failed."
+      console.error('Gemini API error:', data);
+
+      return res.status(502).json({
+        error: data.error?.message ||
+          'Gemini could not generate the resources.'
       });
     }
 
     const generatedText =
       data.candidates?.[0]?.content?.parts
-        ?.map(part => part.text || "")
-        .join("")
+        ?.map(part => part.text || '')
+        .join('')
         .trim();
 
     if (!generatedText) {
       return res.status(502).json({
-        error: "Gemini returned an empty response."
+        error: 'Gemini returned an empty response. Please try again.'
       });
     }
 
     const cleanedText = generatedText
-      .replace(/^```json\s*/i, "")
-      .replace(/^```\s*/i, "")
-      .replace(/\s*```$/, "")
+      .replace(/^```json\s*/i, '')
+      .replace(/^```\s*/i, '')
+      .replace(/\s*```$/i, '')
       .trim();
 
     const resources = JSON.parse(cleanedText);
 
     if (
-      !resources.title ||
+      typeof resources.title !== 'string' ||
       !Array.isArray(resources.notes) ||
-      !Array.isArray(resources.questions)
+      !resources.notes.every(note => typeof note === 'string') ||
+      !Array.isArray(resources.questions) ||
+      !resources.questions.every(
+        q =>
+          q &&
+          typeof q.q === 'string' &&
+          typeof q.a === 'string'
+      ) ||
+      typeof resources.example !== 'string'
     ) {
-      throw new Error("Invalid classroom resource structure.");
+      throw new Error('Invalid classroom resource structure.');
     }
 
-    return res.status(200).json(resources);
+    const allowedVisuals = [
+      'refraction',
+      'photosynthesis',
+      'water',
+      'fractions',
+      'generic'
+    ];
+
+    if (!allowedVisuals.includes(resources.visual)) {
+      resources.visual = 'generic';
+    }
+
+    return res.status(200).json({
+      title: resources.title,
+      grade: resources.grade || 'Your class',
+      subject: resources.subject || 'General',
+      confidence:
+        'AI-generated draft — teacher review required',
+      notes: resources.notes,
+      example: resources.example,
+      questions: resources.questions,
+      visual: resources.visual
+    });
 
   } catch (error) {
-    console.error("Generation error:", error);
+    console.error('Classroom Saathi generation error:', error);
 
     return res.status(500).json({
-      error: "Unable to generate classroom resources. Please try again."
+      error: 'Unable to generate classroom resources. Please try again.'
     });
   }
 }
