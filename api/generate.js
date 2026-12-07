@@ -3,18 +3,22 @@ export const config = { maxDuration: 60 };
 
 const PRIMARY_MODEL = process.env.GEMINI_MODEL || "gemini-3.8-flash";
 
-// Tried in order. Duplicates are removed automatically.
+// Keep fallback lean so a single user request doesn't multiply free-tier quota usage.
 const MODEL_CHAIN = [
-  ...new Set([PRIMARY_MODEL, "gemini-2.5-flash", "gemini-3.5-flash-lite"])
+  ...new Set([PRIMARY_MODEL, "gemini-3.5-flash-lite"])
 ];
 
 const MAX_INSTRUCTION_LENGTH = 4000;
 const MAX_QUESTIONS = 20;
 const PER_CALL_TIMEOUT_MS = 20000;
 const TOTAL_BUDGET_MS = 55000; // stay under maxDuration
-const RETRY_DELAY_MS = 1500;
+const RETRY_DELAY_MS = 2000;
+const CACHE_TTL_MS = 10 * 60 * 1000; // 10 minutes
+const MAX_CACHE_ENTRIES = 200;
 
-const SYSTEM_PROMPT = `
+const responseCache = new Map();
+
+const SYSTEM_INSTRUCTION = `
 You are Classroom Saathi, an expert Indian school teaching assistant.
 
 Create accurate, age-appropriate educational resources for Indian school students.
@@ -65,10 +69,8 @@ RULES:
 17. Keep explanations educationally accurate.
 `;
 
-function buildPrompt(text, questionCount) {
-  return `${SYSTEM_PROMPT}
-
-TEACHER INSTRUCTION:
+function buildUserPrompt(text, questionCount) {
+  return `TEACHER INSTRUCTION:
 
 ${text}
 
@@ -81,6 +83,34 @@ The questions array must contain exactly ${questionCount} objects.
 Return only valid JSON.`;
 }
 
+function getCacheKey(text, questionCount) {
+  return `${questionCount}::${text.trim().toLowerCase().replace(/\s+/g, " ")}`;
+}
+
+function readCache(key) {
+  const entry = responseCache.get(key);
+  if (!entry) return null;
+
+  if (Date.now() > entry.expiresAt) {
+    responseCache.delete(key);
+    return null;
+  }
+
+  return entry.value;
+}
+
+function writeCache(key, value) {
+  if (responseCache.size >= MAX_CACHE_ENTRIES) {
+    const oldestKey = responseCache.keys().next().value;
+    if (oldestKey) responseCache.delete(oldestKey);
+  }
+
+  responseCache.set(key, {
+    value,
+    expiresAt: Date.now() + CACHE_TTL_MS
+  });
+}
+
 // ========================================
 // ERROR TYPE
 // ========================================
@@ -91,6 +121,14 @@ class GeminiError extends Error {
     this.name = "GeminiError";
     this.status = status; // HTTP status when available
   }
+}
+
+function isQuotaOrRateLimitError(error) {
+  if (!error) return false;
+  if (error.status === 429) return true;
+  return /429|quota|rate limit|resource_exhausted|too many requests/i.test(
+    error.message || ""
+  );
 }
 
 // ========================================
@@ -265,15 +303,17 @@ function parseResources(raw, expectedCount) {
 // GEMINI API REQUEST (single attempt, one model)
 // ========================================
 
-function buildGenerationConfig(model) {
+function getMaxOutputTokens(questionCount) {
+  return Math.min(6000, Math.max(1500, 900 + questionCount * 160));
+}
+
+function buildGenerationConfig(model, questionCount) {
   const config = {
     responseMimeType: "application/json",
     temperature: 0.4,
-    // Thinking tokens can count against this limit, so keep it generous.
-    maxOutputTokens: 8000
+    maxOutputTokens: getMaxOutputTokens(questionCount)
   };
 
-  // Keep reasoning light so the JSON isn't cut off and responses are faster.
   if (model.startsWith("gemini-3")) {
     config.thinkingConfig = { thinkingLevel: "low" };
   } else if (model.startsWith("gemini-2.5-flash")) {
@@ -299,22 +339,22 @@ async function callGemini(text, questionCount, model, timeoutMs) {
   try {
     response = await fetch(url, {
       method: "POST",
-
       headers: {
         "Content-Type": "application/json",
         "x-goog-api-key": apiKey
       },
-
       body: JSON.stringify({
+        systemInstruction: {
+          parts: [{ text: SYSTEM_INSTRUCTION }]
+        },
         contents: [
           {
             role: "user",
-            parts: [{ text: buildPrompt(text, questionCount) }]
+            parts: [{ text: buildUserPrompt(text, questionCount) }]
           }
         ],
-        generationConfig: buildGenerationConfig(model)
+        generationConfig: buildGenerationConfig(model, questionCount)
       }),
-
       signal: AbortSignal.timeout(timeoutMs)
     });
   } catch (error) {
@@ -365,11 +405,11 @@ async function callGemini(text, questionCount, model, timeoutMs) {
   }
 
   const generatedText = candidate.content?.parts
-    ?.map(part => part.text || "")
+    ?.filter(part => !part.thought)
+    .map(part => part.text || "")
     .join("")
     .trim();
 
-  // Throws a plain Error on bad structure / wrong question count
   return parseResources(generatedText, questionCount);
 }
 
@@ -384,11 +424,13 @@ async function generateWithFallback(text, questionCount) {
   let lastError = new Error("No Gemini model was attempted.");
 
   for (const model of MODEL_CHAIN) {
-    for (let attempt = 1; attempt <= 2; attempt++) {
+    const maxAttempts = 2;
+
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
       const remaining = TOTAL_BUDGET_MS - (Date.now() - startedAt);
 
       if (remaining < 5000) {
-        throw lastError; // out of time budget
+        throw lastError;
       }
 
       try {
@@ -413,15 +455,19 @@ async function generateWithFallback(text, questionCount) {
 
         const status = error.status;
 
-        // Key problems: no model will work, stop immediately.
+        // Auth/key errors won't succeed on another model
         if (status === 401 || status === 403) throw error;
 
-        // Model-specific problems (bad request / not found): skip to next model.
+        // Invalid model or bad request: skip to next model
         if (status === 400 || status === 404) break;
 
-        // Overload, rate limit, timeout, truncation, bad JSON, wrong count:
-        // retry once on the same model, then fall through to the next model.
-        if (attempt === 1) await sleep(RETRY_DELAY_MS);
+        // Quota/rate limit: don't spam retries on the same model; try next model once
+        if (isQuotaOrRateLimitError(error)) break;
+
+        // Transient timeout / truncation / malformed output: retry once
+        if (attempt < maxAttempts) {
+          await sleep(RETRY_DELAY_MS * attempt);
+        }
       }
     }
   }
@@ -464,24 +510,31 @@ export default async function handler(req, res) {
     return res.status(400).json({ error: error.message });
   }
 
+  const cacheKey = getCacheKey(instruction, questionCount);
+  const cached = readCache(cacheKey);
+  if (cached) {
+    return res.status(200).json(cached);
+  }
+
   try {
     const resources = await generateWithFallback(
       instruction,
       questionCount
     );
 
+    writeCache(cacheKey, resources);
     return res.status(200).json(resources);
   } catch (error) {
     console.error("Classroom Saathi Gemini error:", error.message);
 
-    const status = error.status;
-
-    if (status === 429) {
+    if (isQuotaOrRateLimitError(error)) {
       return res.status(429).json({
         error:
-          "Usage limit reached. Please try again in a few minutes."
+          "Gemini free-tier usage limit reached. Please wait a minute and try again."
       });
     }
+
+    const status = error.status;
 
     if (status === 401 || status === 403) {
       return res.status(503).json({
