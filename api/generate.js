@@ -4,13 +4,12 @@ const GEMINI_MODEL =
 
 const GROQ_MODEL = "openai/gpt-oss-20b";
 
-// Groq cannot run unless this variable is explicitly set to "true".
 const ENABLE_GROQ_BACKUP =
   process.env.ENABLE_GROQ_BACKUP === "true";
 
 const MAX_INSTRUCTION_LENGTH = 4000;
 const MAX_QUESTIONS = 20;
-const PROVIDER_TIMEOUT_MS = 12000;
+const PROVIDER_TIMEOUT_MS = 30000;
 
 const SYSTEM_PROMPT = `
 You are Classroom Saathi, an expert Indian school teaching assistant.
@@ -79,6 +78,10 @@ The questions array must contain exactly ${questionCount} objects.
 Return only valid JSON.`;
 }
 
+// ========================================
+// QUESTION COUNT
+// ========================================
+
 const NUMBER_WORDS = {
   one: 1,
   two: 2,
@@ -128,6 +131,10 @@ function getQuestionCount(text) {
   return count;
 }
 
+// ========================================
+// RESPONSE VALIDATION
+// ========================================
+
 function parseResources(raw, expectedCount) {
   if (typeof raw !== "string" || !raw.trim()) {
     throw new Error("Empty AI response.");
@@ -153,7 +160,11 @@ function parseResources(raw, expectedCount) {
     throw new Error("AI returned invalid JSON.");
   }
 
-  if (!data || typeof data !== "object" || Array.isArray(data)) {
+  if (
+    !data ||
+    typeof data !== "object" ||
+    Array.isArray(data)
+  ) {
     throw new Error("Invalid classroom resource structure.");
   }
 
@@ -248,11 +259,30 @@ function parseResources(raw, expectedCount) {
   };
 }
 
-async function providerRequest(url, options) {
-  const response = await fetch(url, {
-    ...options,
-    signal: AbortSignal.timeout(PROVIDER_TIMEOUT_MS)
-  });
+// ========================================
+// COMMON PROVIDER REQUEST
+// ========================================
+
+async function providerRequest(url, options, providerName) {
+  let response;
+
+  try {
+    response = await fetch(url, {
+      ...options,
+      signal: AbortSignal.timeout(PROVIDER_TIMEOUT_MS)
+    });
+  } catch (error) {
+    if (error.name === "TimeoutError" ||
+        error.name === "AbortError") {
+      throw new Error(
+        `${providerName} request timed out after ${PROVIDER_TIMEOUT_MS / 1000} seconds.`
+      );
+    }
+
+    throw new Error(
+      `${providerName} network error: ${error.message}`
+    );
+  }
 
   const raw = await response.text();
 
@@ -262,14 +292,18 @@ async function providerRequest(url, options) {
     data = JSON.parse(raw);
   } catch {
     throw new Error(
-      `Invalid provider response. HTTP ${response.status}.`
+      `${providerName} returned an invalid response. HTTP ${response.status}.`
     );
   }
 
   if (!response.ok) {
-    throw new Error(
+    const message =
       data.error?.message ||
-      `Provider request failed. HTTP ${response.status}.`
+      data.message ||
+      `HTTP ${response.status}`;
+
+    throw new Error(
+      `${providerName} API error (${response.status}): ${message}`
     );
   }
 
@@ -291,33 +325,37 @@ async function callGemini(text, questionCount) {
     `https://generativelanguage.googleapis.com/v1beta/models/` +
     `${GEMINI_MODEL}:generateContent`;
 
-  const data = await providerRequest(url, {
-    method: "POST",
+  const data = await providerRequest(
+    url,
+    {
+      method: "POST",
 
-    headers: {
-      "Content-Type": "application/json",
-      "x-goog-api-key": apiKey
-    },
+      headers: {
+        "Content-Type": "application/json",
+        "x-goog-api-key": apiKey
+      },
 
-    body: JSON.stringify({
-      contents: [
-        {
-          role: "user",
-          parts: [
-            {
-              text: buildPrompt(text, questionCount)
-            }
-          ]
+      body: JSON.stringify({
+        contents: [
+          {
+            role: "user",
+            parts: [
+              {
+                text: buildPrompt(text, questionCount)
+              }
+            ]
+          }
+        ],
+
+        generationConfig: {
+          responseMimeType: "application/json",
+          temperature: 0.4,
+          maxOutputTokens: 5000
         }
-      ],
-
-      generationConfig: {
-        responseMimeType: "application/json",
-        temperature: 0.4,
-        maxOutputTokens: 5000
-      }
-    })
-  });
+      })
+    },
+    "Gemini"
+  );
 
   const candidate = data.candidates?.[0];
 
@@ -341,7 +379,7 @@ async function callGemini(text, questionCount) {
 }
 
 // ========================================
-// OPTIONAL BACKUP PROVIDER: GROQ
+// BACKUP PROVIDER: GROQ
 // ========================================
 
 async function callGroq(text, questionCount) {
@@ -378,7 +416,8 @@ async function callGroq(text, questionCount) {
         max_completion_tokens: 5000,
         temperature: 0.2
       })
-    }
+    },
+    "Groq"
   );
 
   const raw = data.choices?.[0]?.message?.content;
@@ -396,6 +435,8 @@ async function callGroq(text, questionCount) {
 
 export default async function handler(req, res) {
 
+  // Only POST requests are accepted.
+
   if (req.method !== "POST") {
     res.setHeader("Allow", "POST");
 
@@ -404,10 +445,15 @@ export default async function handler(req, res) {
     });
   }
 
+  // Validate teacher instruction.
+
   const body = req.body || {};
   const text = body.text;
 
-  if (typeof text !== "string" || !text.trim()) {
+  if (
+    typeof text !== "string" ||
+    !text.trim()
+  ) {
     return res.status(400).json({
       error: "Please provide a teaching instruction."
     });
@@ -422,6 +468,8 @@ export default async function handler(req, res) {
     });
   }
 
+  // Determine requested question count.
+
   let questionCount;
 
   try {
@@ -429,13 +477,6 @@ export default async function handler(req, res) {
   } catch (error) {
     return res.status(400).json({
       error: error.message
-    });
-  }
-
-  if (!process.env.GEMINI_API_KEY) {
-    return res.status(503).json({
-      error:
-        "Gemini is not configured. Please check your environment variables."
     });
   }
 
@@ -461,47 +502,45 @@ export default async function handler(req, res) {
       "Classroom Saathi Gemini error:",
       geminiError.message
     );
-
-    // ====================================
-    // SECOND: GROQ ONLY IF EXPLICITLY ON
-    // ====================================
-
-    if (
-      ENABLE_GROQ_BACKUP &&
-      process.env.GROQ_API_KEY
-    ) {
-      try {
-        console.log(
-          "Classroom Saathi: Paid Groq backup enabled."
-        );
-
-        const resources = await callGroq(
-          instruction,
-          questionCount
-        );
-
-        console.log(
-          "Classroom Saathi: Groq fallback successful."
-        );
-
-        return res.status(200).json(resources);
-
-      } catch (groqError) {
-
-        console.error(
-          "Classroom Saathi Groq error:",
-          groqError.message
-        );
-      }
-    }
-
-    // ====================================
-    // NO AVAILABLE PROVIDER
-    // ====================================
-
-    return res.status(503).json({
-      error:
-        "Gemini is temporarily unavailable or has reached its usage limit. Please try again later."
-    });
   }
+
+  // ======================================
+  // SECOND: TRY GROQ IF ENABLED
+  // ======================================
+
+  if (ENABLE_GROQ_BACKUP && process.env.GROQ_API_KEY) {
+
+    try {
+      console.log(
+        "Classroom Saathi: Trying Groq backup."
+      );
+
+      const resources = await callGroq(
+        instruction,
+        questionCount
+      );
+
+      console.log(
+        "Classroom Saathi: Groq fallback successful."
+      );
+
+      return res.status(200).json(resources);
+
+    } catch (groqError) {
+
+      console.error(
+        "Classroom Saathi Groq error:",
+        groqError.message
+      );
+    }
+  }
+
+  // ======================================
+  // NO PROVIDER AVAILABLE
+  // ======================================
+
+  return res.status(503).json({
+    error:
+      "AI generation is temporarily unavailable. Please try again later."
+  });
 }
