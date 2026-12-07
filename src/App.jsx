@@ -1,4 +1,3 @@
-
 import React, { useEffect, useRef, useState } from 'react';
 import {
   AudioLines, BookOpen, Check, ChevronDown, ClipboardList,
@@ -84,6 +83,7 @@ export default function App() {
   const [lang, setLang] = useState('en-IN');
   const [request, setRequest] = useState('');
   const [result, setResult] = useState(null);
+  const [errorMsg, setErrorMsg] = useState('');
   const [listening, setListening] = useState(false);
   const [status, setStatus] = useState('Ready when you are');
   const [tab, setTab] = useState('notes');
@@ -194,6 +194,8 @@ export default function App() {
 
     if (isGenerating) return;
 
+    window.speechSynthesis?.cancel();
+    setErrorMsg('');
     setIsGenerating(true);
     setStatus('Gemini AI is preparing your classroom resources...');
 
@@ -235,11 +237,11 @@ export default function App() {
       setStatus(
         'AI draft generated successfully. Please review before teaching.'
       );
-
     } catch (error) {
       console.error('Classroom Saathi:', error);
-      setStatus(error.message || 'Unable to generate resources.');
-
+      const message = error.message || 'Unable to generate resources.';
+      setErrorMsg(message);
+      setStatus(message);
     } finally {
       setIsGenerating(false);
     }
@@ -275,7 +277,7 @@ ${result.questions.map((q, i) =>
   `${i + 1}. ${q.q}\nAnswer: ${q.a}`
 ).join('\n\n')}
 
-Teacher review required.`;
+${result.confidence || 'Teacher review required.'}`;
   }
 
   async function copy() {
@@ -400,6 +402,12 @@ Teacher review required.`;
 
             <div className="status">{status}</div>
 
+            {errorMsg && (
+              <div className="error-banner" role="alert">
+                {errorMsg}
+              </div>
+            )}
+
             <hr />
 
             <div className="suggesthead">
@@ -414,6 +422,7 @@ Teacher review required.`;
                   key={sample}
                   onClick={() => {
                     setRequest(sample);
+                    setErrorMsg('');
                     setStatus('Sample loaded. Generate when ready.');
                   }}
                 >
@@ -470,7 +479,10 @@ Teacher review required.`;
                   <button
                     type="button"
                     className="clear"
-                    onClick={() => setResult(null)}
+                    onClick={() => {
+                      window.speechSynthesis?.cancel();
+                      setResult(null);
+                    }}
                     aria-label="Clear result"
                   >
                     <X />
