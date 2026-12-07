@@ -1,10 +1,18 @@
+// Vercel: allow up to 60s (Hobby plan max). Without this, the default is much shorter.
+export const config = { maxDuration: 60 };
 
-const GEMINI_MODEL =
-  process.env.GEMINI_MODEL || "gemini-3.8-flash";
+const PRIMARY_MODEL = process.env.GEMINI_MODEL || "gemini-3.8-flash";
+
+// Tried in order. Duplicates are removed automatically.
+const MODEL_CHAIN = [
+  ...new Set([PRIMARY_MODEL, "gemini-2.5-flash", "gemini-3.5-flash-lite"])
+];
 
 const MAX_INSTRUCTION_LENGTH = 4000;
 const MAX_QUESTIONS = 20;
-const PROVIDER_TIMEOUT_MS = 30000;
+const PER_CALL_TIMEOUT_MS = 20000;
+const TOTAL_BUDGET_MS = 55000; // stay under maxDuration
+const RETRY_DELAY_MS = 1500;
 
 const SYSTEM_PROMPT = `
 You are Classroom Saathi, an expert Indian school teaching assistant.
@@ -41,7 +49,7 @@ RULES:
 1. Identify topic, grade and subject.
 2. Use simple, student-friendly language.
 3. Generate structured and useful notes.
-4. Include three real-life examples in the example field when requested.
+4. When real-life examples are requested, put all of them in the example field as ONE single string (not an array).
 5. Generate the exact number of questions requested.
 6. If no number is specified, generate five questions.
 7. Every question must have a correct answer.
@@ -71,6 +79,18 @@ Generate exactly ${questionCount} questions.
 The questions array must contain exactly ${questionCount} objects.
 
 Return only valid JSON.`;
+}
+
+// ========================================
+// ERROR TYPE
+// ========================================
+
+class GeminiError extends Error {
+  constructor(message, status) {
+    super(message);
+    this.name = "GeminiError";
+    this.status = status; // HTTP status when available
+  }
 }
 
 // ========================================
@@ -155,27 +175,18 @@ function parseResources(raw, expectedCount) {
     throw new Error("AI returned invalid JSON.");
   }
 
-  if (
-    !data ||
-    typeof data !== "object" ||
-    Array.isArray(data)
-  ) {
+  if (!data || typeof data !== "object" || Array.isArray(data)) {
     throw new Error("Invalid classroom resource structure.");
   }
 
-  if (
-    typeof data.title !== "string" ||
-    !data.title.trim()
-  ) {
+  if (typeof data.title !== "string" || !data.title.trim()) {
     throw new Error("Lesson title is missing.");
   }
 
   if (
     !Array.isArray(data.notes) ||
     data.notes.length === 0 ||
-    data.notes.some(
-      note => typeof note !== "string" || !note.trim()
-    )
+    data.notes.some(note => typeof note !== "string" || !note.trim())
   ) {
     throw new Error("Classroom notes are incomplete.");
   }
@@ -203,10 +214,7 @@ function parseResources(raw, expectedCount) {
       throw new Error("A question or answer is incomplete.");
     }
 
-    return {
-      q: q.trim(),
-      a: a.trim()
-    };
+    return { q: q.trim(), a: a.trim() };
   });
 
   let example = data.example;
@@ -236,8 +244,7 @@ function parseResources(raw, expectedCount) {
         ? data.subject.trim()
         : "To be confirmed",
 
-    confidence:
-      "AI-generated draft — teacher review required",
+    confidence: "AI-generated draft — teacher review required",
 
     notes: data.notes.map(note => note.trim()),
 
@@ -255,19 +262,37 @@ function parseResources(raw, expectedCount) {
 }
 
 // ========================================
-// GEMINI API REQUEST
+// GEMINI API REQUEST (single attempt, one model)
 // ========================================
 
-async function callGemini(text, questionCount) {
+function buildGenerationConfig(model) {
+  const config = {
+    responseMimeType: "application/json",
+    temperature: 0.4,
+    // Thinking tokens can count against this limit, so keep it generous.
+    maxOutputTokens: 8000
+  };
+
+  // Keep reasoning light so the JSON isn't cut off and responses are faster.
+  if (model.startsWith("gemini-3")) {
+    config.thinkingConfig = { thinkingLevel: "low" };
+  } else if (model.startsWith("gemini-2.5-flash")) {
+    config.thinkingConfig = { thinkingBudget: 0 };
+  }
+
+  return config;
+}
+
+async function callGemini(text, questionCount, model, timeoutMs) {
   const apiKey = process.env.GEMINI_API_KEY;
 
   if (!apiKey) {
-    throw new Error("Gemini API key is not configured.");
+    throw new GeminiError("Gemini API key is not configured.", 401);
   }
 
   const url =
     `https://generativelanguage.googleapis.com/v1beta/models/` +
-    `${GEMINI_MODEL}:generateContent`;
+    `${model}:generateContent`;
 
   let response;
 
@@ -284,37 +309,23 @@ async function callGemini(text, questionCount) {
         contents: [
           {
             role: "user",
-            parts: [
-              {
-                text: buildPrompt(text, questionCount)
-              }
-            ]
+            parts: [{ text: buildPrompt(text, questionCount) }]
           }
         ],
-
-        generationConfig: {
-          responseMimeType: "application/json",
-          temperature: 0.4,
-          maxOutputTokens: 5000
-        }
+        generationConfig: buildGenerationConfig(model)
       }),
 
-      signal: AbortSignal.timeout(PROVIDER_TIMEOUT_MS)
+      signal: AbortSignal.timeout(timeoutMs)
     });
-
   } catch (error) {
-    if (
-      error.name === "TimeoutError" ||
-      error.name === "AbortError"
-    ) {
-      throw new Error(
-        `Gemini request timed out after ${PROVIDER_TIMEOUT_MS / 1000} seconds.`
+    if (error.name === "TimeoutError" || error.name === "AbortError") {
+      throw new GeminiError(
+        `${model} timed out after ${Math.round(timeoutMs / 1000)} seconds.`,
+        408
       );
     }
 
-    throw new Error(
-      `Gemini network error: ${error.message}`
-    );
+    throw new GeminiError(`Gemini network error: ${error.message}`, 0);
   }
 
   const rawResponse = await response.text();
@@ -324,30 +335,33 @@ async function callGemini(text, questionCount) {
   try {
     data = JSON.parse(rawResponse);
   } catch {
-    throw new Error(
-      `Gemini returned an invalid response. HTTP ${response.status}.`
+    throw new GeminiError(
+      `${model} returned an invalid response. HTTP ${response.status}.`,
+      response.status
     );
   }
 
   if (!response.ok) {
-    throw new Error(
-      `Gemini API error (${response.status}): ${
+    throw new GeminiError(
+      `${model} API error (${response.status}): ${
         data.error?.message || "Unknown Gemini error."
-      }`
+      }`,
+      response.status
     );
   }
 
   const candidate = data.candidates?.[0];
 
   if (!candidate) {
-    throw new Error(
+    throw new GeminiError(
       data.promptFeedback?.blockReason ||
-      "Gemini did not return a response."
+        `${model} did not return a response.`,
+      502
     );
   }
 
   if (candidate.finishReason === "MAX_TOKENS") {
-    throw new Error("Gemini response was truncated.");
+    throw new GeminiError(`${model} response was truncated.`, 502);
   }
 
   const generatedText = candidate.content?.parts
@@ -355,7 +369,64 @@ async function callGemini(text, questionCount) {
     .join("")
     .trim();
 
+  // Throws a plain Error on bad structure / wrong question count
   return parseResources(generatedText, questionCount);
+}
+
+// ========================================
+// RETRY + MODEL FALLBACK
+// ========================================
+
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+
+async function generateWithFallback(text, questionCount) {
+  const startedAt = Date.now();
+  let lastError = new Error("No Gemini model was attempted.");
+
+  for (const model of MODEL_CHAIN) {
+    for (let attempt = 1; attempt <= 2; attempt++) {
+      const remaining = TOTAL_BUDGET_MS - (Date.now() - startedAt);
+
+      if (remaining < 5000) {
+        throw lastError; // out of time budget
+      }
+
+      try {
+        const result = await callGemini(
+          text,
+          questionCount,
+          model,
+          Math.min(PER_CALL_TIMEOUT_MS, remaining)
+        );
+
+        console.log(
+          `Classroom Saathi: success with ${model} (attempt ${attempt}).`
+        );
+
+        return result;
+      } catch (error) {
+        lastError = error;
+
+        console.warn(
+          `Classroom Saathi: ${model} attempt ${attempt} failed: ${error.message}`
+        );
+
+        const status = error.status;
+
+        // Key problems: no model will work, stop immediately.
+        if (status === 401 || status === 403) throw error;
+
+        // Model-specific problems (bad request / not found): skip to next model.
+        if (status === 400 || status === 404) break;
+
+        // Overload, rate limit, timeout, truncation, bad JSON, wrong count:
+        // retry once on the same model, then fall through to the next model.
+        if (attempt === 1) await sleep(RETRY_DELAY_MS);
+      }
+    }
+  }
+
+  throw lastError;
 }
 
 // ========================================
@@ -363,33 +434,25 @@ async function callGemini(text, questionCount) {
 // ========================================
 
 export default async function handler(req, res) {
-
   if (req.method !== "POST") {
     res.setHeader("Allow", "POST");
-
-    return res.status(405).json({
-      error: "Method not allowed."
-    });
+    return res.status(405).json({ error: "Method not allowed." });
   }
 
   const body = req.body || {};
   const text = body.text;
 
-  if (
-    typeof text !== "string" ||
-    !text.trim()
-  ) {
-    return res.status(400).json({
-      error: "Please provide a teaching instruction."
-    });
+  if (typeof text !== "string" || !text.trim()) {
+    return res
+      .status(400)
+      .json({ error: "Please provide a teaching instruction." });
   }
 
   const instruction = text.trim();
 
   if (instruction.length > MAX_INSTRUCTION_LENGTH) {
     return res.status(400).json({
-      error:
-        `Maximum instruction length is ${MAX_INSTRUCTION_LENGTH} characters.`
+      error: `Maximum instruction length is ${MAX_INSTRUCTION_LENGTH} characters.`
     });
   }
 
@@ -398,33 +461,38 @@ export default async function handler(req, res) {
   try {
     questionCount = getQuestionCount(instruction);
   } catch (error) {
-    return res.status(400).json({
-      error: error.message
-    });
+    return res.status(400).json({ error: error.message });
   }
 
   try {
-    const resources = await callGemini(
+    const resources = await generateWithFallback(
       instruction,
       questionCount
     );
 
-    console.log(
-      "Classroom Saathi: Gemini generation successful."
-    );
-
     return res.status(200).json(resources);
-
   } catch (error) {
+    console.error("Classroom Saathi Gemini error:", error.message);
 
-    console.error(
-      "Classroom Saathi Gemini error:",
-      error.message
-    );
+    const status = error.status;
+
+    if (status === 429) {
+      return res.status(429).json({
+        error:
+          "Usage limit reached. Please try again in a few minutes."
+      });
+    }
+
+    if (status === 401 || status === 403) {
+      return res.status(503).json({
+        error:
+          "The AI service is not configured correctly. Please contact the site owner."
+      });
+    }
 
     return res.status(503).json({
       error:
-        "Gemini is temporarily unavailable. Please try again later."
+        "The AI service is busy right now. Please try again in a minute."
     });
   }
 }
