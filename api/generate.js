@@ -304,7 +304,7 @@ function parseResources(raw, expectedCount) {
 // ========================================
 
 function getMaxOutputTokens(questionCount) {
-  return Math.min(6000, Math.max(1500, 900 + questionCount * 160));
+  return Math.min(8000, Math.max(4000, 2000 + questionCount * 250));
 }
 
 function buildGenerationConfig(model, questionCount) {
